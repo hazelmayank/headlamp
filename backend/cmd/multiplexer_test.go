@@ -2855,6 +2855,66 @@ func TestGetOrCreateConnection_ConcurrentDialFailure(t *testing.T) {
 	m.mutex.RUnlock()
 }
 
+func TestGetOrCreateConnection_ConcurrentWaiterRefreshesToken(t *testing.T) {
+	g := newGatedUpstream(t, false)
+	m := newMultiplexerForGatedUpstream(t, g)
+
+	clientConn, clientServer := createTestWebSocketConnection()
+	require.NotNil(t, clientConn)
+	t.Cleanup(clientServer.Close)
+	t.Cleanup(func() { _ = clientConn.Close() })
+
+	msg := Message{ClusterID: "test-cluster", Path: "/api/v1/pods", Query: "watch=true", UserID: "test-user"}
+	token1 := "token-initial"
+	token2 := "token-refreshed"
+
+	results := make(chan getOrCreateResult, 2)
+
+	var callers sync.WaitGroup
+
+	t.Cleanup(func() {
+		g.releaseHandshakes()
+		callers.Wait()
+		m.CloseConnection(msg.ClusterID, msg.Path, msg.UserID)
+	})
+
+	dial := func(token *string) {
+		conn, err := m.getOrCreateConnection(msg, clientConn, token)
+		results <- getOrCreateResult{conn, err}
+	}
+
+	callers.Go(func() { dial(&token1) })
+
+	require.Eventually(t, func() bool { return g.arrived.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+
+	callers.Go(func() { dial(&token2) })
+
+	connKey := m.createConnectionKey(msg.ClusterID, msg.Path, msg.UserID)
+
+	require.Eventually(t, func() bool {
+		m.mutex.RLock()
+		defer m.mutex.RUnlock()
+
+		call, ok := m.inFlight[connKey]
+
+		return ok && call.waiters == 1
+	}, 5*time.Second, 5*time.Millisecond)
+	g.releaseHandshakes()
+
+	first, second := <-results, <-results
+	require.NoError(t, first.err)
+	require.NoError(t, second.err)
+	require.NotNil(t, first.conn)
+	require.Same(t, first.conn, second.conn)
+	assert.EqualValues(t, 1, g.arrived.Load())
+
+	first.conn.mu.RLock()
+	defer first.conn.mu.RUnlock()
+
+	require.NotNil(t, first.conn.Token)
+	assert.Equal(t, token2, *first.conn.Token)
+}
+
 func TestGetOrCreateConnection_InFlightIsPerKey(t *testing.T) {
 	t.Run("different keys dial independently", testDifferentKeysDialIndependently)
 	t.Run("retry after a failed dial dials again", testRetryAfterFailedDial)
